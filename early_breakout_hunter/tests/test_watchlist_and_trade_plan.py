@@ -209,7 +209,25 @@ def test_build_trade_plan_approved_and_sizing_formula() -> None:
     df5m = _make_df5m(base_low=99.40, last_close=100.40)
     feats = _clean_features(close_5m=100.40, breakout_level_5m=100.00, overhead_resistance_price=103.50)
 
-    # 1. Verify exact uncapped formula: size = (equity * risk%) / stop_distance
+    # 1a. Verify zero-cost formula parity when fees/slippage/cost-sizing are disabled.
+    zero_cost_cfg = ScanConfig(
+        trade=TradeConfig(
+            account_equity_usdt=10_000.0,
+            risk_per_trade_pct=0.75,
+            max_position_pct=100.0,
+            fee_pct_per_side=0.0,
+            exit_slippage_pct=0.0,
+            include_costs_in_sizing=False,
+        )
+    )
+    zero_plan = build_trade_plan("SOLUSDT", feats, df5m, zero_cost_cfg)
+    assert zero_plan.approved is True
+    expected_zero_qty = (10_000.0 * 0.0075) / (zero_plan.entry_mid - zero_plan.stop_price)
+    assert zero_plan.position_qty == pytest.approx(expected_zero_qty, rel=1e-6)
+    assert zero_plan.risk_amount_usdt == pytest.approx(75.0, rel=1e-6)
+
+    # 1b. Verify default cost-inclusive sizing keeps worst-case stop-out loss (incl. fees & slippage) <= $75.00
+    #     and measures blended TP1/TP2 net_rr honestly (< gross blended 2.0R).
     uncapped_cfg = ScanConfig(trade=TradeConfig(account_equity_usdt=10_000.0, risk_per_trade_pct=0.75, max_position_pct=100.0))
     plan = build_trade_plan("SOLUSDT", feats, df5m, uncapped_cfg)
     assert plan.approved is True
@@ -223,15 +241,43 @@ def test_build_trade_plan_approved_and_sizing_formula() -> None:
     assert plan.time_stop_minutes == 60
     assert len(plan.reasons_for) >= 1
     assert len(plan.risks_against) >= 1
-    expected_qty = (10_000.0 * 0.0075) / (plan.entry_mid - plan.stop_price)
-    assert plan.position_qty == pytest.approx(expected_qty, rel=1e-6)
-    assert plan.risk_amount_usdt == pytest.approx(75.0, rel=1e-6)
+    assert plan.position_qty < zero_plan.position_qty
+    assert plan.risk_amount_usdt == pytest.approx(75.0, rel=1e-5)
+
+    eff_entry = plan.entry_mid * (1.0 + plan.estimated_slippage_pct / 100.0)
+    eff_stop = plan.stop_price * (1.0 - uncapped_cfg.trade.exit_slippage_pct / 100.0)
+    fee_r = uncapped_cfg.trade.fee_pct_per_side / 100.0
+    worst_case_loss = plan.position_qty * ((eff_entry - eff_stop) + (eff_entry + eff_stop) * fee_r)
+    assert worst_case_loss == pytest.approx(75.0, rel=1e-5)
+    assert uncapped_cfg.trade.min_net_reward_risk_ratio <= plan.net_rr < 2.0
 
     # 2. Verify max_position_pct cap enforces risk discipline
     capped_cfg = ScanConfig(trade=TradeConfig(account_equity_usdt=10_000.0, risk_per_trade_pct=0.75, max_position_pct=15.0))
     capped_plan = build_trade_plan("SOLUSDT", feats, df5m, capped_cfg)
     assert capped_plan.approved is True
     assert capped_plan.position_notional_usdt == pytest.approx(1500.0, rel=1e-6)
+
+
+def test_build_trade_plan_rejects_when_costs_destroy_blended_net_rr() -> None:
+    df5m = _make_df5m(base_low=99.40, last_close=100.40)
+    feats = _clean_features(
+        close_5m=100.40,
+        breakout_level_5m=100.00,
+        overhead_resistance_price=103.50,
+    )
+    feats["spread_pct"] = 0.14
+    high_cost_cfg = ScanConfig(
+        trade=TradeConfig(
+            fee_pct_per_side=0.25,
+            exit_slippage_pct=0.15,
+            min_net_reward_risk_ratio=1.30,
+        )
+    )
+    plan = build_trade_plan("SOLUSDT", feats, df5m, high_cost_cfg)
+    assert plan.approved is False
+    assert plan.action == "NO TRADE"
+    assert "rr_too_low" in plan.rejection_reason
+    assert plan.net_rr < high_cost_cfg.trade.min_net_reward_risk_ratio
 
 
 def test_build_trade_plan_rejects_low_rr_to_resistance() -> None:
@@ -332,3 +378,63 @@ def test_build_trade_plan_rejects_empty_explicit_ask_book() -> None:
     assert plan.action == "NO TRADE"
     assert "slippage_too_high" in plan.rejection_reason
 
+
+def test_rescanning_same_closed_candle_cannot_confirm() -> None:
+    cfg = ScanConfig(confirm=ConfirmConfig(confirm_scans=3, min_hold_closes=2))
+    sm = WatchlistStateMachine(cfg)
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Scan 1 (breakout candle closes) -> DETECTED
+    e1 = sm.update_symbol(
+        "SOLUSDT",
+        _clean_features(close_5m=100.40, low_5m=100.05),
+        filters_passed=True,
+        now_utc=t0,
+        candle_time=t0,
+    )
+    assert e1 is not None
+    assert e1.state == SetupState.DETECTED
+    assert e1.hold_closes == 1
+    assert e1.retest_held is False
+
+    # Scan 2 (30s later, same closed 5m candle) -> CONFIRMING, no fake retest or extra hold_close
+    e2 = sm.update_symbol(
+        "SOLUSDT",
+        _clean_features(close_5m=100.40, low_5m=100.05),
+        filters_passed=True,
+        now_utc=t0 + timedelta(seconds=30),
+        candle_time=t0,
+    )
+    assert e2 is not None
+    assert e2.state == SetupState.CONFIRMING
+    assert e2.consecutive_clean_scans == 2
+    assert e2.hold_closes == 1
+    assert e2.retest_held is False
+
+    # Scan 3 (60s later, still same closed 5m candle) -> must remain CONFIRMING, not CONFIRMED
+    e3 = sm.update_symbol(
+        "SOLUSDT",
+        _clean_features(close_5m=100.40, low_5m=100.05),
+        filters_passed=True,
+        now_utc=t0 + timedelta(seconds=60),
+        candle_time=t0,
+    )
+    assert e3 is not None
+    assert e3.state == SetupState.CONFIRMING
+    assert e3.consecutive_clean_scans == 3
+    assert e3.hold_closes == 1
+    assert e3.retest_held is False
+
+    # Scan 4 (new closed 5m candle) -> retest and hold close count, confirming the setup
+    t1 = t0 + timedelta(minutes=5)
+    e4 = sm.update_symbol(
+        "SOLUSDT",
+        _clean_features(close_5m=100.55, low_5m=100.05),
+        filters_passed=True,
+        now_utc=t1,
+        candle_time=t1,
+    )
+    assert e4 is not None
+    assert e4.state == SetupState.CONFIRMED
+    assert e4.hold_closes == 2
+    assert e4.retest_held is True

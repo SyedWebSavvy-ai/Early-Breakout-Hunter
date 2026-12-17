@@ -501,28 +501,31 @@ def build_trade_plan(
     stop_price = float(candidate_stop)
     stop_distance = entry_mid - stop_price
 
-    # Position sizing: size = (equity * risk%) / stop_distance, capped by max_position_pct.
+    # Position sizing & slippage estimation (2-pass so book walk and cost-inclusive risk converge).
     risk_budget_usdt = trcfg.account_equity_usdt * (trcfg.risk_per_trade_pct / PCT_SCALE)
-    raw_qty = risk_budget_usdt / max(stop_distance, MIN_EPS)
-    raw_notional = raw_qty * entry_mid
     max_notional = trcfg.account_equity_usdt * (trcfg.max_position_pct / PCT_SCALE)
-    if raw_notional > max_notional:
-        position_notional = max_notional
-        position_qty = position_notional / entry_mid
-        actual_risk_usdt = position_qty * stop_distance
-        risks_against.append(f"Position capped at {trcfg.max_position_pct:.1f}% max spot allocation")
-    else:
-        position_notional = raw_notional
-        position_qty = raw_qty
-        actual_risk_usdt = risk_budget_usdt
-
-    # Slippage estimation (from depth book if supplied, else spread).
     spread_pct = _finite_float(features, "spread_pct") or 0.05
     depth_supplied = depth_info is not None
     asks_df = depth_info.get("asks") if isinstance(depth_info, Mapping) else None
+
+    fee_rate = max(0.0, float(trcfg.fee_pct_per_side)) / PCT_SCALE
+    exit_slip_rate = max(0.0, float(trcfg.exit_slippage_pct)) / PCT_SCALE
+
+    init_entry_slip_rate = max(0.0, 0.5 * spread_pct) / PCT_SCALE
+    if trcfg.include_costs_in_sizing:
+        eff_entry_init = entry_mid * (1.0 + init_entry_slip_rate)
+        eff_stop_init = stop_price * (1.0 - exit_slip_rate)
+        init_risk_per_unit = max(
+            (eff_entry_init - eff_stop_init) + eff_entry_init * fee_rate + eff_stop_init * fee_rate,
+            MIN_EPS,
+        )
+    else:
+        init_risk_per_unit = max(stop_distance, MIN_EPS)
+
+    init_notional = min(max_notional, (risk_budget_usdt / init_risk_per_unit) * entry_mid)
     est_slippage_pct, book_fillable = _estimate_book_slippage_pct(
         asks_df,
-        position_notional,
+        init_notional,
         spread_pct,
         depth_supplied=depth_supplied,
     )
@@ -549,28 +552,103 @@ def build_trade_plan(
             depth_persistence=depth_persistence,
         )
 
-    # RR measured to nearest real overhead swing resistance (if present).
-    nearest_res = _finite_float(features, "overhead_resistance_price")
-    round_trip_cost_per_unit = entry_mid * ((2.0 * trcfg.fee_pct_per_side + est_slippage_pct) / PCT_SCALE)
+    entry_slip_rate = max(0.0, float(est_slippage_pct)) / PCT_SCALE
+    eff_entry_px = entry_mid * (1.0 + entry_slip_rate)
+    eff_stop_exit_px = stop_price * (1.0 - exit_slip_rate)
+    stop_loss_per_unit = max(
+        (eff_entry_px - eff_stop_exit_px) + eff_entry_px * fee_rate + eff_stop_exit_px * fee_rate,
+        MIN_EPS,
+    )
+    risk_per_unit_for_sizing = stop_loss_per_unit if trcfg.include_costs_in_sizing else max(stop_distance, MIN_EPS)
 
+    raw_qty = risk_budget_usdt / risk_per_unit_for_sizing
+    raw_notional = raw_qty * entry_mid
+    position_notional = min(raw_notional, max_notional)
+
+    # Re-walk ask book once if sized notional moved meaningfully after cost adjustment.
+    if asks_df is not None and abs(position_notional - init_notional) / max(init_notional, MIN_EPS) > 0.02:
+        est_slippage_2, book_fillable_2 = _estimate_book_slippage_pct(
+            asks_df,
+            position_notional,
+            spread_pct,
+            depth_supplied=depth_supplied,
+        )
+        if not book_fillable_2 or not np.isfinite(est_slippage_2) or est_slippage_2 > trcfg.max_estimated_slippage_pct:
+            return _rejected_plan(
+                sym,
+                action="NO TRADE",
+                reason=(
+                    f"slippage_too_high: estimated entry slippage {est_slippage_2:.3f}% > "
+                    f"{trcfg.max_estimated_slippage_pct:.3f}%"
+                    if np.isfinite(est_slippage_2)
+                    else "slippage_too_high: ask order book depth insufficient for position size"
+                ),
+                now_utc=now,
+                expiry_seconds=trcfg.plan_expiry_seconds,
+                reasons_for=reasons_for,
+                risks_against=risks_against,
+                entry_low=entry_low,
+                entry_high=entry_high,
+                entry_mid=entry_mid,
+                stop_price=stop_price,
+                stop_pct=stop_pct,
+                estimated_slippage_pct=est_slippage_2 if np.isfinite(est_slippage_2) else 999.0,
+                depth_persistence=depth_persistence,
+            )
+        est_slippage_pct = est_slippage_2
+        entry_slip_rate = max(0.0, float(est_slippage_pct)) / PCT_SCALE
+        eff_entry_px = entry_mid * (1.0 + entry_slip_rate)
+        stop_loss_per_unit = max(
+            (eff_entry_px - eff_stop_exit_px) + eff_entry_px * fee_rate + eff_stop_exit_px * fee_rate,
+            MIN_EPS,
+        )
+        risk_per_unit_for_sizing = stop_loss_per_unit if trcfg.include_costs_in_sizing else max(stop_distance, MIN_EPS)
+        raw_qty = risk_budget_usdt / risk_per_unit_for_sizing
+        raw_notional = raw_qty * entry_mid
+
+    if raw_notional > max_notional:
+        position_notional = max_notional
+        position_qty = position_notional / entry_mid
+        actual_risk_usdt = position_qty * risk_per_unit_for_sizing
+        risks_against.append(f"Position capped at {trcfg.max_position_pct:.1f}% max spot allocation")
+    else:
+        position_notional = raw_notional
+        position_qty = raw_qty
+        actual_risk_usdt = position_qty * risk_per_unit_for_sizing
+
+    # RR measured to nearest real overhead swing resistance + honest blended TP1/TP2 net R:R.
+    nearest_res = _finite_float(features, "overhead_resistance_price")
     if nearest_res is not None and nearest_res > entry_mid:
         rr_to_res = (nearest_res - entry_mid) / max(stop_distance, MIN_EPS)
         effective_target = min(nearest_res, entry_mid + trcfg.tp2_rr * stop_distance)
-        net_rr = max(0.0, ((effective_target - entry_mid) - round_trip_cost_per_unit) / max(stop_distance, MIN_EPS))
     else:
         nearest_res = None if (nearest_res is None or nearest_res <= entry_mid) else nearest_res
         rr_to_res = trcfg.tp2_rr
         effective_target = entry_mid + trcfg.tp2_rr * stop_distance
-        net_rr = max(0.0, ((effective_target - entry_mid) - round_trip_cost_per_unit) / max(stop_distance, MIN_EPS))
 
-    if rr_to_res < trcfg.min_reward_risk_ratio or net_rr < trcfg.min_reward_risk_ratio:
+    tp1_price = entry_mid + trcfg.tp1_rr * stop_distance
+    tp2_price = min(effective_target, entry_mid + trcfg.tp2_rr * stop_distance)
+    if tp2_price <= tp1_price:
+        tp2_price = effective_target
+        if tp1_price >= tp2_price and tp2_price > entry_mid:
+            tp1_price = entry_mid + 0.65 * (tp2_price - entry_mid)
+
+    tp1_frac = float(np.clip(trcfg.tp1_close_pct / PCT_SCALE, 0.0, 1.0))
+    tp1_exit_px = tp1_price * (1.0 - exit_slip_rate)
+    tp2_exit_px = tp2_price * (1.0 - exit_slip_rate)
+    tp1_net_pnl = (tp1_exit_px - eff_entry_px) - (eff_entry_px * fee_rate + tp1_exit_px * fee_rate)
+    tp2_net_pnl = (tp2_exit_px - eff_entry_px) - (eff_entry_px * fee_rate + tp2_exit_px * fee_rate)
+    blended_net_pnl = tp1_frac * tp1_net_pnl + (1.0 - tp1_frac) * tp2_net_pnl
+    net_rr = max(0.0, blended_net_pnl / max(stop_loss_per_unit, MIN_EPS))
+
+    if rr_to_res < trcfg.min_reward_risk_ratio or net_rr < trcfg.min_net_reward_risk_ratio:
         res_note = f" (resistance at {nearest_res:.6g})" if nearest_res is not None else ""
         return _rejected_plan(
             sym,
             action="NO TRADE",
             reason=(
-                f"rr_too_low: measured R:R={rr_to_res:.2f}, net R:R={net_rr:.2f} < "
-                f"min {trcfg.min_reward_risk_ratio:.2f}{res_note}"
+                f"rr_too_low: measured R:R={rr_to_res:.2f} (min {trcfg.min_reward_risk_ratio:.2f}), "
+                f"blended net R:R={net_rr:.2f} (min {trcfg.min_net_reward_risk_ratio:.2f}){res_note}"
             ),
             now_utc=now,
             expiry_seconds=trcfg.plan_expiry_seconds,
@@ -588,21 +666,15 @@ def build_trade_plan(
             depth_persistence=depth_persistence,
         )
 
-    tp1_price = entry_mid + trcfg.tp1_rr * stop_distance
-    tp2_price = min(effective_target, entry_mid + trcfg.tp2_rr * stop_distance)
-    if tp2_price <= tp1_price:
-        tp2_price = effective_target
-        if tp1_price >= tp2_price and tp2_price > entry_mid:
-            tp1_price = entry_mid + 0.65 * (tp2_price - entry_mid)
-
     time_stop_minutes = int(trcfg.time_stop_candles_5m * 5)
     trailing_rule = (
-        f"Close {trcfg.tp1_close_pct:.0f}% at TP1 ({tp1_price:.6g}), move stop to breakeven ({entry_mid:.6g}), "
-        f"and trail remaining {100.0 - trcfg.tp1_close_pct:.0f}% below 5m EMA21 / {trcfg.stop_atr_multiple:.1f}x ATR toward TP2."
+        f"Close {trcfg.tp1_close_pct:.0f}% at TP1 ({tp1_price:.6g}), move stop to breakeven ({eff_entry_px:.6g}), "
+        f"and trail remaining {100.0 - trcfg.tp1_close_pct:.0f}% below 5m EMA{trcfg.trailing_ema_period} / "
+        f"{trcfg.trailing_atr_multiple:.1f}x ATR toward TP2."
     )
     time_stop_rule = (
         f"Exit at market after {time_stop_minutes}m ({trcfg.time_stop_candles_5m} closed 5m bars) "
-        f"if trade has not reached +0.5R or loses VWAP."
+        f"if trade has not reached +{trcfg.time_stop_min_progress_r:.1f}R or loses VWAP."
     )
     invalidation_text = (
         f"Invalidate on 5m close below stop ({stop_price:.6g}), close below breakout level "
@@ -621,7 +693,12 @@ def build_trade_plan(
         penalty_sum += trcfg.depth_spoof_penalty_points
 
     net_score = float(np.clip(raw_score - penalty_sum, 0.0, PCT_SCALE))
-    if net_score >= trcfg.grade_a_min_score and net_rr >= trcfg.grade_a_min_rr and features.get("trend_state_15m") == "UPTREND":
+    if (
+        net_score >= trcfg.grade_a_min_score
+        and rr_to_res >= trcfg.grade_a_min_rr
+        and net_rr >= trcfg.min_net_reward_risk_ratio
+        and features.get("trend_state_15m") == "UPTREND"
+    ):
         grade = "A"
     elif net_score >= trcfg.grade_b_min_score:
         grade = "B"

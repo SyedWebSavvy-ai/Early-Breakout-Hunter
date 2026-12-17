@@ -242,8 +242,14 @@ def build_universe(
     merged["base_asset"] = merged["symbol"].str.slice(0, -quote_len)
     merged["quote_asset"] = quote
 
-    # Exclude stablecoins / fiat bases and self-pairs.
-    valid_base = ~merged["base_asset"].isin(cfg.excluded_bases)
+    # Exclude stablecoins / fiat bases, extra non-crypto bases, self-pairs, and unlabeled stable-like pairs.
+    valid_base = ~merged["base_asset"].isin(cfg.excluded_bases | cfg.excluded_bases_extra)
+    low_px = merged["low_price"].where(merged["low_price"] > 0.0)
+    range_pct = (merged["high_price"] - merged["low_price"]) / low_px * 100.0
+    stable_like = (
+        merged["last_price"].between(cfg.stable_like_price_min, cfg.stable_like_price_max)
+        & (range_pct < cfg.stable_like_max_range_pct)
+    ).fillna(False)
 
     # Exclude leveraged tokens (UP/DOWN/BULL/BEAR).
     not_leveraged = ~_is_leveraged_base(merged["base_asset"], cfg)
@@ -300,7 +306,7 @@ def build_universe(
                     mapped_age_ok.at[idx] = False
         age_ok &= mapped_age_ok
 
-    keep_mask = valid_base & not_leveraged & valid_prices & spread_ok & vol_ok & count_ok & age_ok
+    keep_mask = valid_base & ~stable_like & not_leveraged & valid_prices & spread_ok & vol_ok & count_ok & age_ok
     filtered = merged.loc[keep_mask].copy()
     if filtered.empty:
         return _empty_universe_frame()

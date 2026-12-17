@@ -69,6 +69,16 @@ class UniverseConfig:
     known_non_leveraged_bases: frozenset[str] = field(
         default_factory=lambda: frozenset({"JUP", "SYRUP", "SOUP", "COUP"})
     )
+    # Non-crypto synthetic stock/ETF tickers or anomalous symbols excluded from crypto SPOT universe.
+    excluded_bases_extra: frozenset[str] = field(
+        default_factory=lambda: frozenset({"U", "GOOGLB", "SNDKB", "SOXSB"})
+    )
+    # Lower price bound ($) for detecting unlisted/unlabeled USD-pegged stablecoin-like pairs.
+    stable_like_price_min: float = 0.97
+    # Upper price bound ($) for detecting unlisted/unlabeled USD-pegged stablecoin-like pairs.
+    stable_like_price_max: float = 1.03
+    # Maximum 24h (high - low) / low (%) range below which a ~$1 pair is treated as stablecoin-like.
+    stable_like_max_range_pct: float = 0.5
     # Minimum listing age in days to avoid unstable new-listing price discovery.
     min_listing_age_days: int = 14
     # Minimum 24h rolling window duration (hours) expected in /ticker/24hr for mature pairs.
@@ -246,6 +256,9 @@ class TrapConfig:
     max_extension_above_ema21_atr: float = 3.0
     # Maximum single-candle range in ATR multiples before rejecting climactic spike.
     max_single_candle_atr_multiple: float = 3.5
+    # Single-candle SHARE rule only applies when the dominant bar is itself climactic
+    # (range >= this many ATRs). A 0.8-2 ATR breakout candle is the early signal, not a trap.
+    spike_min_candle_atr: float = 2.0
     # Maximum 24h % price gain allowed before rejecting as late pump (>20%).
     max_24h_pump_pct: float = 20.0
     # Minimum 5m relative volume (RVOL) required to confirm genuine participation.
@@ -366,8 +379,19 @@ class TradeConfig:
     tp3_rr: float = 4.0
     # Minimum Risk:Reward ratio (measured to nearest real resistance) required to issue BUY.
     min_reward_risk_ratio: float = 1.8
+    # Minimum blended TP1/TP2 Risk:Reward ratio net of entry/exit fees & slippage.
+    min_net_reward_risk_ratio: float = 1.15
     # Assumed Binance spot trading fee per side (%).
     fee_pct_per_side: float = 0.10
+    # Conservative exit slippage (%) assumed on stop-loss, trailing, VWAP, and time-stop exits.
+    exit_slippage_pct: float = 0.05
+    # Include round-trip trading fees and entry/exit slippage in stop-loss position sizing.
+    include_costs_in_sizing: bool = True
+    # Post-TP1 trailing stop ATR multiple and 5m EMA period.
+    trailing_atr_multiple: float = 1.5
+    trailing_ema_period: int = 21
+    # Minimum favorable R-progress required within time_stop_candles_5m before time-stop exit.
+    time_stop_min_progress_r: float = 0.5
     # Time stop in closed 5m candles if trade stalls without hitting progress threshold.
     time_stop_candles_5m: int = 12
     # Plan validity window in seconds before entry order setup expires.
@@ -429,6 +453,12 @@ class BacktestConfig:
     reentry_cooldown_bars_5m: int = 6
     # Number of 5m bars in a 24-hour window for causal rolling 24h return in historical replay.
     bars_24h_5m: int = 288
+    # Require explicit limit-zone touch (low <= limit_price) before plan expiry instead of unconditional fill.
+    require_limit_fill: bool = True
+    # Limit fill price anchor within TradePlan zone: "entry_mid" (conservative) or "entry_high".
+    limit_fill_anchor: str = "entry_mid"
+    # Local cache directory for paginated historical Binance SPOT klines.
+    history_cache_dir: str = ".kline_cache"
 
 
 @dataclass(frozen=True)

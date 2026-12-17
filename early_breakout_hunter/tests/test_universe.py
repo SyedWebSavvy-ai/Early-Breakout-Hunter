@@ -217,3 +217,42 @@ def test_cheap_screen_handles_empty_input() -> None:
     top, snap = cheap_screen(None, empty, cfg)
     assert top == []
     assert snap.empty
+
+
+def test_excludes_extra_bases_and_stable_like_pairs() -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    cfg = UniverseConfig()
+
+    stable_like_row = _make_ticker_row("USDXUSDT", last_price=1.0006, now_utc=now)
+    stable_like_row["highPrice"] = "1.0020"
+    stable_like_row["lowPrice"] = "0.9990"  # ~0.30% range (< 0.5%)
+
+    active_dollar_row = _make_ticker_row("ONEDOLUSDT", last_price=1.0006, now_utc=now)
+    active_dollar_row["highPrice"] = "1.0500"
+    active_dollar_row["lowPrice"] = "0.9500"  # ~10.5% range (>= 0.5%)
+
+    missing_hl_row = _make_ticker_row("NOHLUSDT", last_price=1.0006, now_utc=now)
+    missing_hl_row.pop("highPrice", None)
+    missing_hl_row.pop("lowPrice", None)
+
+    t24 = [
+        _make_ticker_row("UUSDT", last_price=25.0, now_utc=now),
+        _make_ticker_row("GOOGLBUSDT", last_price=180.0, now_utc=now),
+        _make_ticker_row("SNDKBUSDT", last_price=50.0, now_utc=now),
+        _make_ticker_row("SOXSBUSDT", last_price=40.0, now_utc=now),
+        stable_like_row,
+        active_dollar_row,
+        missing_hl_row,
+    ]
+    bt = [
+        _make_book_row("UUSDT", bid_price=25.0, ask_price=25.01),
+        _make_book_row("GOOGLBUSDT", bid_price=180.0, ask_price=180.10),
+        _make_book_row("SNDKBUSDT", bid_price=50.0, ask_price=50.02),
+        _make_book_row("SOXSBUSDT", bid_price=40.0, ask_price=40.02),
+        _make_book_row("USDXUSDT", bid_price=1.0004, ask_price=1.0008),
+        _make_book_row("ONEDOLUSDT", bid_price=1.0004, ask_price=1.0008),
+        _make_book_row("NOHLUSDT", bid_price=1.0004, ask_price=1.0008),
+    ]
+
+    universe = build_universe(cfg, ticker_24h=t24, book_ticker=bt, now_utc=now)
+    assert set(universe["symbol"].tolist()) == {"ONEDOLUSDT", "NOHLUSDT"}

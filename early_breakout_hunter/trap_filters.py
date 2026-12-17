@@ -134,6 +134,8 @@ def single_candle_spike(
         and move_atr >= tcfg.min_move_atr_for_spike_check
         and share is not None
         and share > tcfg.max_single_candle_move_share
+        and peak_bar_atr is not None
+        and peak_bar_atr >= tcfg.spike_min_candle_atr
     ):
         return (
             False,

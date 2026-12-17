@@ -433,15 +433,19 @@ class WatchlistStateMachine:
         existing.consecutive_clean_scans += 1
         existing.last_seen_at = now
 
+        is_new_candle = True
         if resolved_candle_time is not None:
             ct_utc = _ensure_utc(resolved_candle_time)
-            if existing.last_candle_time is None or ct_utc > existing.last_candle_time:
+            is_new_candle = existing.last_candle_time is None or ct_utc > existing.last_candle_time
+            if is_new_candle:
                 existing.hold_closes += 1
                 existing.last_candle_time = ct_utc
         else:
             existing.hold_closes += 1
 
-        if low_5m is not None:
+        # A retest only counts on a NEWLY closed candle; re-reading the breakout
+        # candle itself on every 30s scan is not a retest.
+        if low_5m is not None and is_new_candle:
             band_lo = existing.breakout_level * (1.0 - ccfg.retest_band_pct / PCT_SCALE)
             band_hi = existing.breakout_level * (1.0 + ccfg.retest_band_pct / PCT_SCALE)
             if band_lo <= low_5m <= band_hi and close_5m >= existing.breakout_level:

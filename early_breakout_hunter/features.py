@@ -14,8 +14,7 @@ from ta.momentum import RSIIndicator
 from ta.trend import EMAIndicator
 from ta.volatility import AverageTrueRange, BollingerBands
 
-from candle_patterns import BULLISH_PATTERN_NAMES, candle_context
-from config import CandlePatternConfig, FeatureConfig, ScanConfig, TrapConfig
+from config import FeatureConfig, ScanConfig, TrapConfig
 
 PCT_SCALE = 100.0
 MIN_EPS = 1e-12
@@ -23,12 +22,12 @@ MIN_EPS = 1e-12
 
 def _resolve_configs(
     cfg: ScanConfig | FeatureConfig | None,
-) -> tuple[FeatureConfig, TrapConfig, CandlePatternConfig]:
+) -> tuple[FeatureConfig, TrapConfig]:
     if isinstance(cfg, ScanConfig):
-        return cfg.features, cfg.traps, cfg.candle_patterns
+        return cfg.features, cfg.traps
     if isinstance(cfg, FeatureConfig):
-        return cfg, TrapConfig(), CandlePatternConfig()
-    return FeatureConfig(), TrapConfig(), CandlePatternConfig()
+        return cfg, TrapConfig()
+    return FeatureConfig(), TrapConfig()
 
 
 def _prepare_df(df: pd.DataFrame | None) -> pd.DataFrame:
@@ -213,7 +212,7 @@ def compute_btc_context(
     cfg: ScanConfig | FeatureConfig | None = None,
 ) -> dict[str, Any]:
     """Compute Layer 1 BTC market-gate context from closed 15m BTCUSDT candles."""
-    fcfg, tcfg, _ = _resolve_configs(cfg)
+    fcfg, tcfg = _resolve_configs(cfg)
     df = _prepare_df(df_btc_15m)
     min_needed = max(fcfg.atr_period + 2, fcfg.btc_1h_bars_15m + 1)
     if df.empty or len(df) < min_needed:
@@ -370,7 +369,7 @@ def compute_features(
     Never mutates input DataFrames and enforces strictly causal (no look-ahead)
     windows. Handles short/empty/NaN frames cleanly.
     """
-    fcfg, tcfg, cp_cfg = _resolve_configs(cfg)
+    fcfg, tcfg = _resolve_configs(cfg)
     d1 = _prepare_df(df1m)
     d5 = _prepare_df(df5m)
     d15 = _prepare_df(df15m)
@@ -455,11 +454,6 @@ def compute_features(
         "is_rolling_over_5m": False,
         "lower_highs_after_spike": 0,
         "consecutive_green_5m": 0,
-        "candle_patterns_enabled": bool(cp_cfg.enabled),
-        "candle_context_patterns": [],
-        "candle_pattern_bonus": 0.0,
-        "candle_pattern_penalty": 0.0,
-        "candle_failed_breakout_wick": False,
         "early_score": 0.0,
         "score_breakdown": {},
     }
@@ -767,45 +761,6 @@ def compute_features(
 
     # --- Weighted 0-100 early_score with per-component contributions ---
     early_score, breakdown = _compute_early_score(out, fcfg)
-
-    # --- Optional candle-context bonus points and trap penalty (OFF by default) ---
-    if cp_cfg.enabled:
-        ctx_df = candle_context(
-            d5,
-            cp_cfg,
-            breakout_level=out.get("breakout_level_5m"),
-        )
-        if not ctx_df.empty:
-            last_row = ctx_df.iloc[-1]
-            active_patterns: list[str] = []
-            bonus_map = {
-                "bullish_engulfing": float(cp_cfg.bonus_bullish_engulfing),
-                "pin_bar_rejection": float(cp_cfg.bonus_pin_bar_rejection),
-                "inside_bar_breakout": float(cp_cfg.bonus_inside_bar_breakout),
-                "strong_close_breakout": float(cp_cfg.bonus_strong_close_breakout),
-            }
-            raw_bonus = 0.0
-            for pname in BULLISH_PATTERN_NAMES:
-                if bool(last_row.get(pname, False)):
-                    active_patterns.append(pname)
-                    raw_bonus += bonus_map.get(pname, 0.0)
-            bonus_pts = min(float(cp_cfg.max_total_bonus_points), raw_bonus)
-
-            failed_trap = bool(last_row.get("failed_breakout_wick", False))
-            penalty_pts = float(cp_cfg.trap_penalty_failed_breakout_wick) if failed_trap else 0.0
-            if failed_trap:
-                active_patterns.append("failed_breakout_wick")
-
-            out["candle_context_patterns"] = active_patterns
-            out["candle_pattern_bonus"] = round(bonus_pts, 2)
-            out["candle_pattern_penalty"] = round(penalty_pts, 2)
-            out["candle_failed_breakout_wick"] = failed_trap
-
-            net_delta = round(bonus_pts - penalty_pts, 2)
-            if abs(net_delta) > 0.0:
-                breakdown["candle_context_net"] = net_delta
-                early_score = float(np.clip(round(early_score + net_delta, 2), 0.0, PCT_SCALE))
-
     out["early_score"] = early_score
     out["score_breakdown"] = breakdown
     return out

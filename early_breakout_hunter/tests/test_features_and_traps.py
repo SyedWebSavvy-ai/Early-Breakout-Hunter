@@ -446,3 +446,24 @@ def test_rolling_over_with_minor_inside_wiggle_and_weak_close_rejected() -> None
     assert ok_roll is False
     assert ok_wick is False
 
+
+def test_modest_breakout_candle_is_not_flagged_as_spike() -> None:
+    cfg = ScanConfig()
+    df1m, df5m, df15m, df_btc = _make_clean_breakout_bundle()
+    # Keep bars -5..-2 flat and print a modest ~1.4x ATR breakout bar where >70% of the move is on that bar.
+    for offset in (-5, -4, -3, -2):
+        idx = df5m.index[offset]
+        df5m.loc[idx, ["open", "high", "low", "close"]] = [100.00, 100.10, 99.95, 100.02]
+    idx_last = df5m.index[-1]
+    df5m.loc[idx_last, ["open", "high", "low", "close"]] = [100.02, 100.80, 100.00, 100.75]
+
+    btc_ctx = compute_btc_context(df_btc, cfg)
+    feats = compute_features(df1m, df5m, df15m, btc_ctx, cfg)
+
+    assert feats["move_3_6_max_atr"] >= cfg.traps.min_move_atr_for_spike_check
+    assert feats["single_candle_move_share"] > cfg.traps.max_single_candle_move_share
+    assert feats["last_candle_atr_ratio"] < cfg.traps.spike_min_candle_atr
+
+    ok, reason = single_candle_spike(feats, cfg)
+    assert ok is True
+    assert reason == ""

@@ -431,7 +431,6 @@ def _render_sidebar_settings(defaults: ScanConfig) -> ScanConfig:
         ),
         tracker=cur.tracker,
         backtest=cur.backtest,
-        candle_patterns=cur.candle_patterns,
     )
     st.session_state["scan_config"] = updated_cfg
 
