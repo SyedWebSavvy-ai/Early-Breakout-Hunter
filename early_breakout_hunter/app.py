@@ -7,7 +7,7 @@ Run with:
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import time
 from typing import Any
@@ -54,7 +54,7 @@ def _init_session_state() -> None:
     if "last_scan_error" not in st.session_state:
         st.session_state["last_scan_error"] = None
     if "auto_refresh_enabled" not in st.session_state:
-        st.session_state["auto_refresh_enabled"] = False
+        st.session_state["auto_refresh_enabled"] = True
     if "journal_db_path" not in st.session_state:
         st.session_state["journal_db_path"] = st.session_state["scan_config"].tracker.journal_db_path
 
@@ -232,8 +232,14 @@ def _render_sidebar_settings(defaults: ScanConfig) -> ScanConfig:
         tp1_rr = float(st.number_input("tp1_rr", 0.8, 4.0, float(td.tp1_rr), 0.1, key=f"{wk}td_tp1"))
         tp2_rr = float(st.number_input("tp2_rr", 1.2, 8.0, float(td.tp2_rr), 0.1, key=f"{wk}td_tp2"))
         min_rr = float(st.number_input("min_reward_risk_ratio", 1.0, 5.0, float(td.min_reward_risk_ratio), 0.1, key=f"{wk}td_rr"))
+        min_net_rr = float(st.number_input("min_net_reward_risk_ratio", 0.5, 4.0, float(td.min_net_reward_risk_ratio), 0.05, key=f"{wk}td_net_rr"))
         max_est_slippage = float(st.number_input("max_estimated_slippage_pct (%)", 0.05, 1.5, float(td.max_estimated_slippage_pct), 0.05, key=f"{wk}td_slip"))
+        exit_slippage_pct = float(st.number_input("exit_slippage_pct (%)", 0.0, 1.0, float(td.exit_slippage_pct), 0.01, key=f"{wk}td_eslip"))
         fee_pct_per_side = float(st.number_input("fee_pct_per_side (%)", 0.0, 0.5, float(td.fee_pct_per_side), 0.01, key=f"{wk}td_fee"))
+        include_costs_in_sizing = st.checkbox("include_costs_in_sizing", value=bool(td.include_costs_in_sizing), key=f"{wk}td_costsz")
+        trailing_atr_multiple = float(st.number_input("trailing_atr_multiple", 0.5, 4.0, float(td.trailing_atr_multiple), 0.1, key=f"{wk}td_tatr"))
+        trailing_ema_period = int(st.number_input("trailing_ema_period", 5, 60, int(td.trailing_ema_period), 1, key=f"{wk}td_tema"))
+        time_stop_min_progress_r = float(st.number_input("time_stop_min_progress_r", 0.0, 2.0, float(td.time_stop_min_progress_r), 0.1, key=f"{wk}td_tsr"))
         time_stop_candles = int(st.number_input("time_stop_candles_5m", 3, 48, int(td.time_stop_candles_5m), key=f"{wk}td_ts"))
         depth_wait_sec = float(st.slider("depth_persistence_wait_sec", 5.0, 10.0, float(td.depth_persistence_wait_sec), 0.5, key=f"{wk}td_dpw"))
 
@@ -414,7 +420,13 @@ def _render_sidebar_settings(defaults: ScanConfig) -> ScanConfig:
             tp2_rr=max(tp2_rr, tp1_rr + 0.2),
             tp3_rr=td.tp3_rr,
             min_reward_risk_ratio=min_rr,
+            min_net_reward_risk_ratio=min_net_rr,
             fee_pct_per_side=fee_pct_per_side,
+            exit_slippage_pct=exit_slippage_pct,
+            include_costs_in_sizing=include_costs_in_sizing,
+            trailing_atr_multiple=trailing_atr_multiple,
+            trailing_ema_period=trailing_ema_period,
+            time_stop_min_progress_r=time_stop_min_progress_r,
             time_stop_candles_5m=time_stop_candles,
             plan_expiry_seconds=td.plan_expiry_seconds,
             grade_a_min_score=td.grade_a_min_score,
@@ -431,6 +443,7 @@ def _render_sidebar_settings(defaults: ScanConfig) -> ScanConfig:
         ),
         tracker=cur.tracker,
         backtest=cur.backtest,
+        candle_patterns=cur.candle_patterns,
     )
     st.session_state["scan_config"] = updated_cfg
 
@@ -619,10 +632,16 @@ def _render_market_context_tab(result: ScanResult | None) -> None:
 
     btc = result.btc_context
     blocked = bool(btc.get("btc_dump_blocked", True))
+    btc_trend = str(btc.get("btc_trend", "UNKNOWN"))
     if blocked:
         st.error(f"REGIME: RISK-OFF — {btc.get('btc_gate_reason', 'BTC market gate active')}")
+    elif btc_trend == "DOWNTREND":
+        st.warning(
+            "REGIME: NEUTRAL — BTC gate is open (no sharp dump), "
+            "but BTC 15m trend is DOWNTREND; alt breakouts fail more often."
+        )
     else:
-        st.success(f"REGIME: RISK-ON — BTC 15m trend is {btc.get('btc_trend', 'UNKNOWN')}")
+        st.success(f"REGIME: RISK-ON — BTC 15m trend is {btc_trend}")
 
     b1, b2, b3, b4, b5 = st.columns(5)
     b1.metric("BTC Close", f"${btc.get('btc_close', 0.0):,.2f}" if pd.notna(btc.get("btc_close")) else "N/A")
@@ -654,33 +673,71 @@ def _render_market_context_tab(result: ScanResult | None) -> None:
 def _render_performance_tab(cfg: ScanConfig) -> None:
     journal = _get_journal(cfg)
 
-    if st.button("Evaluate Open Outcomes from Latest 5m Klines"):
-        signals_df = journal.get_signals()
-        if signals_df.empty:
-            st.info("No logged signals in journal yet.")
+    if st.button("Evaluate Open BUY Outcomes from Binance 5m History"):
+        buy_signals_df = journal.get_signals(signal_type="BUY")
+        if buy_signals_df.empty:
+            st.info("No logged BUY signals in journal yet.")
         else:
-            symbols = sorted(signals_df["symbol"].unique().tolist())
+            now_dt = datetime.now(timezone.utc)
+            max_h_min = max(cfg.tracker.eval_horizons_minutes)
+            existing_out = journal.get_outcomes(signal_type="BUY")
+            done_ids: set[int] = set()
+            if not existing_out.empty:
+                done_mask = existing_out["status"].astype(str).isin(
+                    (
+                        "SL_FIRST",
+                        "TP2_AFTER_TP1",
+                        "TRAILING_STOP_AFTER_TP1",
+                        "TIME_STOP",
+                        "INVALIDATED_BREAKOUT",
+                        "INVALIDATED_VWAP",
+                        "UNFILLED_EXPIRED",
+                    )
+                )
+                done_ids = set(int(x) for x in existing_out.loc[done_mask, "signal_id"].tolist())
+
+            pending_df = buy_signals_df.loc[~buy_signals_df["id"].isin(done_ids)]
+            target_df = pending_df if not pending_df.empty else buy_signals_df
             klines_map: dict[str, pd.DataFrame] = {}
+
             with BinanceClient(cfg) as client:
-                for sym in symbols:
+                for sym, grp in target_df.groupby("symbol"):
+                    sym_str = str(sym).upper()
+                    sig_times = pd.to_datetime(grp["timestamp"], utc=True, errors="coerce").dropna()
+                    if sig_times.empty:
+                        continue
+                    earliest = sig_times.min().to_pydatetime() - timedelta(hours=6)
+                    latest = min(now_dt, sig_times.max().to_pydatetime() + timedelta(minutes=max_h_min + 15))
                     try:
-                        klines_map[sym] = client.get_klines(sym, "5m", cfg.features.kline_limit_5m)
+                        klines_map[sym_str] = client.get_historical_klines(
+                            sym_str,
+                            "5m",
+                            start_time=earliest,
+                            end_time=latest,
+                            cache_dir=cfg.backtest.history_cache_dir,
+                            use_cache=True,
+                        )
                     except Exception:
-                        pass
-            evaluate_outcomes(journal, klines_map, cfg)
-            st.success(f"Evaluated outcomes for {len(klines_map)} symbol(s).")
+                        try:
+                            klines_map[sym_str] = client.get_klines(sym_str, "5m", cfg.features.kline_limit_5m)
+                        except Exception:
+                            pass
 
-    stats = journal.get_stats(cfg.tracker)
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Evaluated Signals", int(stats["signal_count"]))
-    k2.metric("Win Rate", f"{stats['win_rate'] * 100.0:.1f}%")
-    k3.metric("Avg R", f"{stats['avg_r']:.2f}R")
-    k4.metric("Expectancy", f"{stats['expectancy']:.2f}R")
+            evaluate_outcomes(journal, klines_map, cfg, signal_type="BUY")
+            st.success(f"Evaluated BUY outcomes across {len(klines_map)} symbol(s).")
+
+    stats = journal.get_stats(cfg.tracker, signal_type="BUY")
+    k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
+    k1.metric("Executed BUY", int(stats["signal_count"]))
+    k2.metric("Fill Rate", f"{stats['fill_rate'] * 100.0:.1f}%", f"{int(stats['unfilled_count'])} unfilled", delta_color="off")
+    k3.metric("Win Rate", f"{stats['win_rate'] * 100.0:.1f}%")
+    k4.metric("Avg R", f"{stats['avg_r']:.2f}R")
+    k5.metric("Expectancy", f"{stats['expectancy']:.2f}R")
     pf_val = stats["profit_factor"]
-    k5.metric("Profit Factor", "∞" if pf_val == float("inf") else f"{pf_val:.2f}")
-    k6.metric("Max Drawdown", f"{stats['max_drawdown_r']:.2f}R")
+    k6.metric("Profit Factor", "∞" if pf_val == float("inf") else f"{pf_val:.2f}")
+    k7.metric("Max Drawdown", f"{stats['max_drawdown_r']:.2f}R")
 
-    st.subheader("Breakdown by Early Score Bucket")
+    st.subheader("BUY Outcomes by Early Score Bucket")
     bucket_df = pd.DataFrame(stats["score_bucket_breakdown"])
     st.dataframe(bucket_df, use_container_width=True, hide_index=True)
 
@@ -692,18 +749,20 @@ def _render_performance_tab(cfg: ScanConfig) -> None:
         display_cols = [c for c in ("id", "timestamp", "symbol", "signal_type", "price", "early_score", "net_score", "grade") if c in sig_df.columns]
         st.dataframe(sig_df.loc[:, display_cols].iloc[::-1], use_container_width=True, hide_index=True)
 
-    out_df = journal.get_outcomes()
+    out_df = journal.get_outcomes(signal_type="BUY")
     if not out_df.empty:
-        st.subheader("Evaluated Outcomes")
+        st.subheader("Evaluated BUY Outcomes")
         out_cols = [
             c
             for c in (
                 "symbol",
                 "signal_type",
                 "timestamp",
+                "filled",
                 "status",
                 "first_hit",
                 "r_multiple",
+                "same_bar_conflict",
                 "mfe_15m_r",
                 "mae_15m_r",
                 "mfe_60m_r",

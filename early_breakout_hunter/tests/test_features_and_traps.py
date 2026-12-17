@@ -467,3 +467,4 @@ def test_modest_breakout_candle_is_not_flagged_as_spike() -> None:
     ok, reason = single_candle_spike(feats, cfg)
     assert ok is True
     assert reason == ""
+

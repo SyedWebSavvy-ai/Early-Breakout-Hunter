@@ -158,6 +158,8 @@ def _simulate_pattern_window(
                 cfg=scan_cfg,
                 slippage_pct=slip_pct,
                 tp1_close_pct=cp_cfg.research_tp1_close_pct,
+                require_limit_fill=False,
+                apply_plan_exits=False,
             )
             if outcome["status"] == "INSUFFICIENT_DATA":
                 continue

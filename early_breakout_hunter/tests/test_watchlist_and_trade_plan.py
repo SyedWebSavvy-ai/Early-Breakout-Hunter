@@ -438,3 +438,4 @@ def test_rescanning_same_closed_candle_cannot_confirm() -> None:
     assert e4.state == SetupState.CONFIRMED
     assert e4.hold_closes == 2
     assert e4.retest_held is True
+

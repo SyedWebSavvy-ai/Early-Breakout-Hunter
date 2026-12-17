@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import logging
+from pathlib import Path
 import random
 import threading
 import time
@@ -23,6 +24,23 @@ from requests.adapters import HTTPAdapter
 from config import ScanConfig
 
 logger = logging.getLogger(__name__)
+
+_INTERVAL_MS: dict[str, int] = {
+    "1m": 60_000,
+    "3m": 180_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "30m": 1_800_000,
+    "1h": 3_600_000,
+    "2h": 7_200_000,
+    "4h": 14_400_000,
+    "6h": 21_600_000,
+    "8h": 28_800_000,
+    "12h": 43_200_000,
+    "1d": 86_400_000,
+    "3d": 259_200_000,
+    "1w": 604_800_000,
+}
 
 KLINE_COLUMNS: tuple[str, ...] = (
     "open_time",
@@ -97,6 +115,32 @@ def _empty_klines_frame() -> pd.DataFrame:
             "taker_buy_quote": pd.Series(dtype="float64"),
         }
     )
+
+
+def _interval_to_ms(interval: str) -> int:
+    clean = str(interval).strip()
+    ms = _INTERVAL_MS.get(clean)
+    if ms is None:
+        raise DataFetchError(
+            f"Unsupported Binance kline interval: {interval!r}",
+            endpoint="/api/v3/klines",
+        )
+    return ms
+
+
+def _to_utc_ms(ts: datetime | pd.Timestamp | str | int | float) -> int:
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        val = int(ts)
+        # Heuristic: treat < 1e11 as seconds, >= 1e11 as milliseconds.
+        return val * 1000 if abs(val) < 100_000_000_000 else val
+    parsed = pd.Timestamp(ts)
+    if pd.isna(parsed):
+        raise ValueError(f"Invalid timestamp: {ts!r}")
+    if parsed.tzinfo is None:
+        parsed = parsed.tz_localize(timezone.utc)
+    else:
+        parsed = parsed.tz_convert(timezone.utc)
+    return int(parsed.timestamp() * 1000)
 
 
 def _empty_ticker_24h_frame() -> pd.DataFrame:
@@ -428,6 +472,110 @@ class BinanceClient:
             endpoint=endpoint,
         )
 
+    def _safe_now_ms(self) -> int:
+        """Current UTC epoch ms conservatively adjusted if Binance server clock lags local clock."""
+        local_now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        with self._state_lock:
+            offset_ms = self._server_clock_offset_ms
+        if offset_ms is not None and offset_ms < 0:
+            return min(local_now_ms, local_now_ms + offset_ms - 1000)
+        return local_now_ms
+
+    def _parse_klines_raw(
+        self,
+        raw: Any,
+        *,
+        clean_symbol: str,
+        safe_now_ms: int | None = None,
+    ) -> tuple[pd.DataFrame, int | None]:
+        """Parse and validate Binance /api/v3/klines payload, enforcing CLOSED candles only.
+
+        Returns (closed_valid_df, max_raw_open_ms).
+        """
+        if raw is None or not isinstance(raw, list):
+            raise DataFetchError(
+                "Unexpected klines response structure",
+                symbol=clean_symbol,
+                endpoint="/api/v3/klines",
+            )
+        if len(raw) == 0:
+            return _empty_klines_frame(), None
+
+        rows: list[list[Any]] = []
+        for entry in raw:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 11:
+                rows.append(
+                    [
+                        entry[0],  # open_time ms
+                        entry[1],  # open
+                        entry[2],  # high
+                        entry[3],  # low
+                        entry[4],  # close
+                        entry[5],  # volume
+                        entry[6],  # close_time ms
+                        entry[8],  # num_trades
+                        entry[9],  # taker_buy_base
+                        entry[10],  # taker_buy_quote
+                    ]
+                )
+
+        if not rows:
+            return _empty_klines_frame(), None
+
+        df = pd.DataFrame(rows, columns=list(KLINE_COLUMNS))
+        open_ms = pd.to_numeric(df["open_time"], errors="coerce")
+        close_ms = pd.to_numeric(df["close_time"], errors="coerce")
+        finite_open = open_ms.dropna()
+        max_raw_open_ms = int(finite_open.max()) if not finite_open.empty else None
+
+        numeric_float_cols = (
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "taker_buy_base",
+            "taker_buy_quote",
+        )
+        for col in numeric_float_cols:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+        df["num_trades"] = pd.to_numeric(df["num_trades"], errors="coerce").fillna(0).astype("int64")
+
+        valid_mask = (
+            open_ms.notna()
+            & close_ms.notna()
+            & (close_ms > open_ms)
+            & np.isfinite(df["open"])
+            & np.isfinite(df["high"])
+            & np.isfinite(df["low"])
+            & np.isfinite(df["close"])
+            & np.isfinite(df["volume"])
+            & (df["open"] > 0.0)
+            & (df["high"] > 0.0)
+            & (df["low"] > 0.0)
+            & (df["close"] > 0.0)
+            & (df["high"] >= df["low"])
+            & (df["high"] >= np.maximum(df["open"], df["close"]))
+            & (df["low"] <= np.minimum(df["open"], df["close"]))
+            & (df["volume"] >= 0.0)
+        )
+
+        cutoff_ms = self._safe_now_ms() if safe_now_ms is None else int(safe_now_ms)
+        closed_mask = close_ms < cutoff_ms
+
+        df = df.loc[valid_mask & closed_mask].copy()
+        if df.empty:
+            return _empty_klines_frame(), max_raw_open_ms
+
+        df["open_time"] = pd.to_datetime(open_ms.loc[df.index].astype("int64"), unit="ms", utc=True)
+        df["close_time"] = pd.to_datetime(close_ms.loc[df.index].astype("int64"), unit="ms", utc=True)
+        df = (
+            df.drop_duplicates(subset=["open_time"], keep="last")
+            .sort_values("open_time", ascending=True)
+            .reset_index(drop=True)
+        )
+        return df.loc[:, list(KLINE_COLUMNS)], max_raw_open_ms
+
     def get_klines(
         self,
         symbol: str,
@@ -453,99 +601,227 @@ class BinanceClient:
             params={"symbol": clean_symbol, "interval": interval, "limit": fetch_limit},
             symbol=clean_symbol,
         )
-
-        if raw is None or not isinstance(raw, list):
-            raise DataFetchError(
-                "Unexpected klines response structure",
-                symbol=clean_symbol,
-                endpoint="/api/v3/klines",
-            )
-        if len(raw) == 0:
-            return _empty_klines_frame()
-
-        rows: list[list[Any]] = []
-        for entry in raw:
-            if isinstance(entry, (list, tuple)) and len(entry) >= 11:
-                rows.append(
-                    [
-                        entry[0],  # open_time ms
-                        entry[1],  # open
-                        entry[2],  # high
-                        entry[3],  # low
-                        entry[4],  # close
-                        entry[5],  # volume
-                        entry[6],  # close_time ms
-                        entry[8],  # num_trades
-                        entry[9],  # taker_buy_base
-                        entry[10],  # taker_buy_quote
-                    ]
-                )
-
-        if not rows:
-            return _empty_klines_frame()
-
-        df = pd.DataFrame(rows, columns=list(KLINE_COLUMNS))
-        open_ms = pd.to_numeric(df["open_time"], errors="coerce")
-        close_ms = pd.to_numeric(df["close_time"], errors="coerce")
-
-        numeric_float_cols = (
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "taker_buy_base",
-            "taker_buy_quote",
-        )
-        for col in numeric_float_cols:
-            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
-        df["num_trades"] = pd.to_numeric(df["num_trades"], errors="coerce").fillna(0).astype("int64")
-
-        # Drop malformed rows, NaN/Inf, or invalid OHLC relationships.
-        valid_mask = (
-            open_ms.notna()
-            & close_ms.notna()
-            & (close_ms > open_ms)
-            & np.isfinite(df["open"])
-            & np.isfinite(df["high"])
-            & np.isfinite(df["low"])
-            & np.isfinite(df["close"])
-            & np.isfinite(df["volume"])
-            & (df["open"] > 0.0)
-            & (df["high"] > 0.0)
-            & (df["low"] > 0.0)
-            & (df["close"] > 0.0)
-            & (df["high"] >= df["low"])
-            & (df["high"] >= np.maximum(df["open"], df["close"]))
-            & (df["low"] <= np.minimum(df["open"], df["close"]))
-            & (df["volume"] >= 0.0)
-        )
-
-        # Enforce CLOSED candles only: guard against local host clock drifting ahead of Binance server time.
-        local_now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        with self._state_lock:
-            offset_ms = self._server_clock_offset_ms
-        if offset_ms is not None and offset_ms < 0:
-            # Server Date header is behind local clock (note HTTP Date has 1s resolution: pad 1000ms safely).
-            safe_now_ms = min(local_now_ms, local_now_ms + offset_ms - 1000)
-        else:
-            safe_now_ms = local_now_ms
-        closed_mask = close_ms < safe_now_ms
-
-        df = df.loc[valid_mask & closed_mask].copy()
+        df, _ = self._parse_klines_raw(raw, clean_symbol=clean_symbol)
         if df.empty:
+            return df
+        return df.tail(int(limit)).reset_index(drop=True)
+
+    @staticmethod
+    def _merge_ranges(ranges: list[list[int]]) -> list[list[int]]:
+        if not ranges:
+            return []
+        ordered = sorted((int(a), int(b)) for a, b in ranges if int(b) >= int(a))
+        merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+        for start_ms, end_ms in ordered[1:]:
+            if start_ms <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], end_ms)
+            else:
+                merged.append([start_ms, end_ms])
+        return merged
+
+    @staticmethod
+    def _subtract_ranges(req_start: int, req_end: int, covered: list[list[int]]) -> list[tuple[int, int]]:
+        if req_end < req_start:
+            return []
+        cursor = int(req_start)
+        missing: list[tuple[int, int]] = []
+        for cov_start, cov_end in covered:
+            if cov_end < cursor:
+                continue
+            if cov_start > req_end:
+                break
+            if cov_start > cursor:
+                missing.append((cursor, min(req_end, cov_start - 1)))
+            cursor = max(cursor, cov_end + 1)
+            if cursor > req_end:
+                break
+        if cursor <= req_end:
+            missing.append((cursor, req_end))
+        return missing
+
+    @staticmethod
+    def _read_kline_cache(cache_file: Path, meta_file: Path) -> tuple[pd.DataFrame, list[list[int]]]:
+        import json
+
+        cached_df = _empty_klines_frame()
+        covered: list[list[int]] = []
+        if cache_file.exists():
+            try:
+                loaded = pd.read_csv(cache_file, compression="gzip")
+                if not loaded.empty and "open_time" in loaded.columns and "close_time" in loaded.columns:
+                    loaded["open_time"] = pd.to_datetime(loaded["open_time"], utc=True, errors="coerce")
+                    loaded["close_time"] = pd.to_datetime(loaded["close_time"], utc=True, errors="coerce")
+                    for col in ("open", "high", "low", "close", "volume", "taker_buy_base", "taker_buy_quote"):
+                        if col in loaded.columns:
+                            loaded[col] = pd.to_numeric(loaded[col], errors="coerce").astype("float64")
+                    if "num_trades" in loaded.columns:
+                        loaded["num_trades"] = pd.to_numeric(loaded["num_trades"], errors="coerce").fillna(0).astype("int64")
+                    loaded = loaded.dropna(subset=["open_time", "close_time"]).sort_values("open_time", ascending=True)
+                    cached_df = loaded.loc[:, [c for c in KLINE_COLUMNS if c in loaded.columns]].reset_index(drop=True)
+            except Exception as exc:
+                logger.warning("Failed reading kline cache %s: %s", cache_file, exc)
+                cached_df = _empty_klines_frame()
+
+        if meta_file.exists():
+            try:
+                raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(raw_meta, dict) and isinstance(raw_meta.get("covered_ranges_ms"), list):
+                    covered = BinanceClient._merge_ranges(
+                        [[int(r[0]), int(r[1])] for r in raw_meta["covered_ranges_ms"] if isinstance(r, (list, tuple)) and len(r) == 2]
+                    )
+            except Exception:
+                covered = []
+
+        if not covered and not cached_df.empty:
+            min_ms = int(cached_df["open_time"].iloc[0].timestamp() * 1000)
+            max_ms = int(cached_df["close_time"].iloc[-1].timestamp() * 1000)
+            covered = [[min_ms, max_ms]]
+
+        return cached_df, covered
+
+    @staticmethod
+    def _write_kline_cache(cache_file: Path, meta_file: Path, df: pd.DataFrame, covered: list[list[int]]) -> None:
+        import json
+
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        out = df.copy()
+        if not out.empty:
+            out["open_time"] = pd.to_datetime(out["open_time"], utc=True).dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            out["close_time"] = pd.to_datetime(out["close_time"], utc=True).dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        out.to_csv(cache_file, index=False, compression="gzip")
+        meta_file.write_text(
+            json.dumps({"covered_ranges_ms": BinanceClient._merge_ranges(covered)}, indent=2),
+            encoding="utf-8",
+        )
+
+    def _fetch_klines_range(
+        self,
+        clean_symbol: str,
+        interval: str,
+        interval_ms: int,
+        range_start_ms: int,
+        range_end_ms: int,
+    ) -> list[pd.DataFrame]:
+        chunks: list[pd.DataFrame] = []
+        cursor = int(range_start_ms)
+        end_bound = int(range_end_ms)
+
+        while cursor <= end_bound:
+            raw = self._request_json(
+                "/api/v3/klines",
+                params={
+                    "symbol": clean_symbol,
+                    "interval": interval,
+                    "startTime": cursor,
+                    "endTime": end_bound,
+                    "limit": 1000,
+                },
+                symbol=clean_symbol,
+            )
+            batch_df, max_raw_open_ms = self._parse_klines_raw(raw, clean_symbol=clean_symbol)
+            if not batch_df.empty:
+                chunks.append(batch_df)
+
+            if not isinstance(raw, list) or len(raw) == 0:
+                break
+            if len(raw) < 1000 or max_raw_open_ms is None:
+                break
+            next_cursor = max_raw_open_ms + interval_ms
+            if next_cursor <= cursor:
+                break
+            cursor = next_cursor
+
+        return chunks
+
+    def get_historical_klines(
+        self,
+        symbol: str,
+        interval: str,
+        start_time: datetime | pd.Timestamp | str | int | float,
+        end_time: datetime | pd.Timestamp | str | int | float | None = None,
+        *,
+        cache_dir: str | Path | None = None,
+        use_cache: bool = True,
+    ) -> pd.DataFrame:
+        """Paginated, read-only Binance SPOT historical closed kline downloader with local cache.
+
+        Reuses cached candles under `cache_dir` (defaults to `cfg.backtest.history_cache_dir`)
+        and only queries missing sub-ranges via `/api/v3/klines`. Enforces closed-candle-only
+        filtering (`close_time < safe_now_ms`) and returns deduplicated UTC-sorted rows.
+        """
+        clean_symbol = str(symbol).strip().upper()
+        if not clean_symbol:
+            raise DataFetchError("Symbol must be non-empty", symbol=symbol, endpoint="/api/v3/klines")
+        interval_ms = _interval_to_ms(interval)
+
+        start_ms = _to_utc_ms(start_time)
+        safe_now_ms = self._safe_now_ms()
+        req_end_ms = _to_utc_ms(end_time) if end_time is not None else safe_now_ms - 1
+        effective_end_ms = min(req_end_ms, safe_now_ms - 1)
+        if effective_end_ms < start_ms:
             return _empty_klines_frame()
 
-        df["open_time"] = pd.to_datetime(open_ms.loc[df.index].astype("int64"), unit="ms", utc=True)
-        df["close_time"] = pd.to_datetime(close_ms.loc[df.index].astype("int64"), unit="ms", utc=True)
+        cached_df = _empty_klines_frame()
+        covered: list[list[int]] = []
+        cache_file: Path | None = None
+        meta_file: Path | None = None
 
-        df = (
-            df.drop_duplicates(subset=["open_time"], keep="last")
+        if use_cache:
+            root = Path(cache_dir or self.cfg.backtest.history_cache_dir)
+            cache_file = root / f"{clean_symbol}_{interval}.csv.gz"
+            meta_file = root / f"{clean_symbol}_{interval}.meta.json"
+            cached_df, covered = self._read_kline_cache(cache_file, meta_file)
+
+        missing_ranges = (
+            self._subtract_ranges(start_ms, effective_end_ms, covered)
+            if use_cache
+            else [(start_ms, effective_end_ms)]
+        )
+
+        # Only fetch ranges wide enough to possibly contain at least one closed candle unless nothing cached.
+        frames: list[pd.DataFrame] = [cached_df] if not cached_df.empty else []
+        fetched_any = False
+        new_covered = list(covered)
+
+        for rng_start, rng_end in missing_ranges:
+            if (rng_end - rng_start + 1) < interval_ms and rng_start != start_ms:
+                continue
+            batches = self._fetch_klines_range(clean_symbol, interval, interval_ms, rng_start, rng_end)
+            if batches:
+                frames.extend(batches)
+            fetched_any = True
+            # Record closed-safe covered bound (do not mark partial in-progress tail beyond latest closed now).
+            closed_safe_end = min(rng_end, self._safe_now_ms() - 1)
+            if closed_safe_end >= rng_start:
+                new_covered.append([rng_start, closed_safe_end])
+
+        if not frames:
+            if use_cache and fetched_any and cache_file is not None and meta_file is not None:
+                self._write_kline_cache(cache_file, meta_file, _empty_klines_frame(), new_covered)
+            return _empty_klines_frame()
+
+        combined = pd.concat(frames, ignore_index=True)
+        combined = (
+            combined.dropna(subset=["open_time", "close_time"])
+            .drop_duplicates(subset=["open_time"], keep="last")
             .sort_values("open_time", ascending=True)
-            .tail(int(limit))
             .reset_index(drop=True)
         )
-        return df.loc[:, list(KLINE_COLUMNS)]
+
+        # Re-verify closed-candle guarantee against updated server-offset clock.
+        final_safe_now = pd.Timestamp(self._safe_now_ms(), unit="ms", tz=timezone.utc)
+        combined = combined.loc[combined["close_time"] < final_safe_now].reset_index(drop=True)
+
+        if use_cache and fetched_any and cache_file is not None and meta_file is not None:
+            self._write_kline_cache(cache_file, meta_file, combined, new_covered)
+
+        start_dt = pd.Timestamp(start_ms, unit="ms", tz=timezone.utc)
+        end_dt = pd.Timestamp(effective_end_ms, unit="ms", tz=timezone.utc)
+        out = combined.loc[
+            (combined["open_time"] >= start_dt) & (combined["close_time"] <= end_dt)
+        ].reset_index(drop=True)
+        return out.loc[:, list(KLINE_COLUMNS)] if not out.empty else _empty_klines_frame()
+
 
     def get_ticker_24h(self) -> pd.DataFrame:
         """Fetch 24-hour rolling ticker statistics for all Binance SPOT symbols (1 call)."""

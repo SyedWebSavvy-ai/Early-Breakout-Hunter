@@ -13,8 +13,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+import numpy as np
 import pandas as pd
 
+from binance_client import BinanceClient
 from config import ScanConfig
 from features import compute_btc_context, compute_features
 from tracker import compute_outcome_stats, evaluate_single_outcome
@@ -28,6 +30,51 @@ def _ensure_utc_ts(ts: datetime | pd.Timestamp | str) -> pd.Timestamp:
     if parsed.tzinfo is None:
         return parsed.tz_localize(timezone.utc)
     return parsed.tz_convert(timezone.utc)
+
+
+def download_historical_klines(
+    symbols: Sequence[str],
+    start_time: datetime | pd.Timestamp | str,
+    end_time: datetime | pd.Timestamp | str | None = None,
+    cfg: ScanConfig | None = None,
+    *,
+    intervals: Sequence[str] = ("5m", "15m"),
+    client: BinanceClient | None = None,
+    use_cache: bool = True,
+) -> dict[str, dict[str, pd.DataFrame]]:
+    """Download and cache paginated closed historical klines for walk-forward backtests."""
+    active_cfg = cfg or ScanConfig()
+    owns_client = client is None
+    active_client = client or BinanceClient(active_cfg)
+    clean_symbols = list(
+        dict.fromkeys(
+            [s.strip().upper() for s in symbols if str(s).strip()] + [active_cfg.features.btc_symbol.upper()]
+        )
+    )
+    out: dict[str, dict[str, pd.DataFrame]] = {}
+    try:
+        btc_sym = active_cfg.features.btc_symbol.upper()
+        for sym in clean_symbols:
+            req_intervals = (
+                [active_cfg.features.btc_interval]
+                if sym == btc_sym and active_cfg.features.btc_interval not in intervals
+                else list(intervals)
+            )
+            tf_map: dict[str, pd.DataFrame] = {}
+            for interval in req_intervals:
+                tf_map[interval] = active_client.get_historical_klines(
+                    sym,
+                    interval,
+                    start_time=start_time,
+                    end_time=end_time,
+                    cache_dir=active_cfg.backtest.history_cache_dir,
+                    use_cache=use_cache,
+                )
+            out[sym] = tf_map
+        return out
+    finally:
+        if owns_client:
+            active_client.close()
 
 
 def slice_as_of(df: pd.DataFrame | None, timestamp: datetime | pd.Timestamp | str) -> pd.DataFrame:
@@ -181,6 +228,9 @@ def _replay_window(
                 sm.remove(sym)
                 continue
 
+            raw_brk = features.get("breakout_level_5m")
+            brk_lvl = float(raw_brk) if raw_brk is not None and np.isfinite(raw_brk) and float(raw_brk) > 0.0 else None
+
             # Evaluate trade outcome strictly on candles after `ts` (bounded by eval_end_ts so IS tuning never touches OOS!).
             bounded_future = slice_as_of(df5m_full, eval_end_ts)
             outcome = evaluate_single_outcome(
@@ -193,6 +243,13 @@ def _replay_window(
                 cfg=active_cfg,
                 slippage_pct=plan.estimated_slippage_pct,
                 tp1_close_pct=plan.tp1_close_pct,
+                entry_low=plan.entry_low,
+                entry_high=plan.entry_high,
+                plan_expiry_time=plan.expiry_utc,
+                require_limit_fill=active_cfg.backtest.require_limit_fill,
+                breakout_level=brk_lvl,
+                prior_candles=df5m_slice,
+                apply_plan_exits=True,
             )
 
             exit_dt = outcome.get("exit_time")
@@ -204,6 +261,8 @@ def _replay_window(
                 {
                     "symbol": sym,
                     "timestamp": now_dt.isoformat(),
+                    "entry_low": plan.entry_low,
+                    "entry_high": plan.entry_high,
                     "entry_mid": plan.entry_mid,
                     "stop_price": plan.stop_price,
                     "tp1_price": plan.tp1_price,

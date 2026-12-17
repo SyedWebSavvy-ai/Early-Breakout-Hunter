@@ -424,6 +424,7 @@ def run_scan(
                             "filters_passed": True,
                             "state": entry.state.value,
                             "depth_spoof_warning": bool(dp_res.spoof_warning) if dp_res else False,
+                            "breakout_level_5m": ev.features.get("breakout_level_5m"),
                         },
                     )
             else:
@@ -444,7 +445,7 @@ def run_scan(
 
         if journal is not None and klines_5m_cache:
             try:
-                journal.evaluate_outcomes(klines_5m_cache, active_cfg)
+                journal.evaluate_outcomes(klines_5m_cache, active_cfg, signal_type="BUY")
             except Exception as exc:
                 logger.warning("Outcome evaluation failed: %s", exc)
 
